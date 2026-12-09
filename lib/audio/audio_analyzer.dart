@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
@@ -7,79 +7,128 @@ import 'package:record/record.dart';
 import '../chord/chord_matcher.dart';
 import '../models/chord_definition.dart';
 import '../models/feedback_result.dart';
-import 'fft_processor.dart';
-import 'frequency_utils.dart';
-import 'ring_buffer.dart';
+import 'audio_clock.dart';
+import 'chord_detection_engine.dart';
+import 'onset_detector.dart';
 
-/// Microphone capture, ring-buffer framing, FFT, and chord feedback stream.
+export 'audio_clock.dart' show MonotonicClock;
+export 'chord_detection_engine.dart' show ChordHit, StrumCapture;
+
+/// A strum with its post-strum spectrum and the [MonotonicClock] time of
+/// its attack (rhythm game, calibration).
+class TimedStrumCapture {
+  const TimedStrumCapture({required this.atUs, required this.capture});
+
+  /// [MonotonicClock] µs at which the attack was recorded (+ the constant
+  /// input latency the mic calibration measures).
+  final int atUs;
+  final StrumCapture capture;
+}
+
+/// Microphone capture feeding [ChordDetectionEngine]; publishes per-frame
+/// [ChordFeedback] (live UI) and [ChordHit]s (a target chord that was actually
+/// strummed — what practice, blitz, songs and strumming advance on).
 class AudioAnalyzer {
   AudioAnalyzer({
     this.sampleRate = 44100,
     this.fftSize = 8192,
-    this.analysisIntervalMs = 80,
-  })  : _fftProcessor = FftProcessor(
+    OnsetDetector? onsetDetector,
+    int strumClusterMs = 160,
+  })  : _engine = ChordDetectionEngine(
+          sampleRate: sampleRate,
           fftSize: fftSize,
-          sampleRate: sampleRate.toDouble(),
+          onsetDetector: onsetDetector,
+          strumClusterMs: strumClusterMs,
         ),
-        _ringBuffer = AudioRingBuffer(fftSize),
         _recorder = AudioRecorder();
 
   final int sampleRate;
   final int fftSize;
-  final int analysisIntervalMs;
 
-  final FftProcessor _fftProcessor;
-  final AudioRingBuffer _ringBuffer;
+  final ChordDetectionEngine _engine;
   final AudioRecorder _recorder;
 
   final StreamController<ChordFeedback> _feedbackController =
       StreamController<ChordFeedback>.broadcast();
+  final StreamController<ChordHit> _hitController =
+      StreamController<ChordHit>.broadcast();
+  final StreamController<int> _onsetController =
+      StreamController<int>.broadcast();
+  final StreamController<TimedStrumCapture> _captureController =
+      StreamController<TimedStrumCapture>.broadcast();
 
   StreamSubscription<List<int>>? _pcmSubscription;
   ChordDefinition? _targetChord;
-  List<ChordDefinition> _freePlayChords = const [];
   var _freePlayMode = false;
-  double _referenceA4Hz = 440;
-  ChordMatcher? _matcher;
-  DateTime? _lastAnalysisTime;
-  DateTime? _ignoreDetectionsUntil;
-  DateTime? _lastWaitingLogAt;
+  double _currentA4 = 440;
   var _isListening = false;
   var _disposed = false;
   /// Bumped on every stop/dispose so a late [start] cannot leave the mic on.
   var _sessionId = 0;
   Future<void>? _operation;
 
-  // --- Strum onset tracking -------------------------------------------------
-  // Short-block RMS envelope of the raw PCM (independent of the FFT window).
-  // A block that jumps well above the recent minimum is a fresh attack
-  // (strum). Fretting an already-ringing string changes its pitch but never
-  // raises the level, so requiring an onset blocks "the chord appeared
-  // without being strummed" false accepts.
-  static const int _onsetBlockMs = 40;
-  static const int _onsetHistoryBlocks = 10; // 400 ms of history
-  static const int _onsetReferenceSkipBlocks = 2; // ignore the newest 80 ms
-  static const double _onsetRatio = 1.8;
-  static const double _onsetMinLevel = 0.012;
-
-  late final int _onsetBlockSamples = (sampleRate * _onsetBlockMs / 1000).round();
-  final List<double> _onsetRmsHistory = <double>[];
-  var _onsetSumSquares = 0.0;
-  var _onsetSampleCount = 0;
-  DateTime? _lastOnsetAt;
+  ChordMatcher get _matcher => _engine.matcher;
 
   Stream<ChordFeedback> get feedbackStream => _feedbackController.stream;
+
+  /// Confirmed strummed chords (see [ChordDetectionEngine]).
+  Stream<ChordHit> get hitStream => _hitController.stream;
+
+  /// Every detected strum attack ([MonotonicClock] µs of the attack) — the
+  /// "heard" flash of the rhythm game and calibration.
+  Stream<int> get onsetStream => _onsetController.stream;
+
+  /// One event per strum, ~70–120 ms after it, with the spectrum needed to
+  /// check which notes were played.
+  Stream<TimedStrumCapture> get strumCaptureStream =>
+      _captureController.stream;
+
+  ChordMatcher get matcher => _engine.matcher;
+
+  /// The engine's strum detector (diagnostics attach to it).
+  OnsetDetector get onsetDetector => _engine.onsetDetector;
+
+  BytesBuilder? _recording;
+
+  /// Starts keeping a copy of every PCM chunk the engine analyses (call
+  /// before [start]; sample 0 of the recording is sample 0 of the session).
+  void startRecording() => _recording = BytesBuilder(copy: false);
+
+  /// The recorded PCM16 mono bytes so far (null if not recording); stops
+  /// recording.
+  Uint8List? takeRecording() {
+    final bytes = _recording?.takeBytes();
+    _recording = null;
+    return bytes;
+  }
+
+  /// [MonotonicClock] µs of sample 0 of the current session, once audio
+  /// has arrived (see [AudioClockMapper]).
+  int? get sampleZeroUs => _clock.sampleZeroUs;
+
+  /// [MonotonicClock] µs up to which every attack's capture has been
+  /// published on [strumCaptureStream] (null before audio arrives).
+  int? get capturedUntilUs => _clock.sampleZeroUs == null
+      ? null
+      : _clock.usOfSample(_engine.sampleClock - _engine.captureLagSamples);
 
   bool get isListening => _isListening;
   bool get isDisposed => _disposed;
 
-  /// Time of the most recent detected strum attack since the last
-  /// [resetAnalysisState] (i.e. since the current target chord was set).
-  DateTime? get lastOnsetAt => _lastOnsetAt;
+  /// Chord currently listened for (null in free play).
+  String? get targetChordId => _freePlayMode ? null : _targetChord?.id;
 
-  /// True when a new strum attack was detected within [window].
+  /// Wall-clock time of the latest strum attack, if any.
+  DateTime? get lastOnsetAt {
+    final strum = _engine.lastStrumSample;
+    if (strum == null) return null;
+    final ageMs = (_engine.sampleClock - strum) * 1000 ~/ sampleRate;
+    return DateTime.now().subtract(Duration(milliseconds: ageMs));
+  }
+
+  /// True when a strum attack was detected within [window].
   bool hasOnsetWithin(Duration window) {
-    final onset = _lastOnsetAt;
+    final onset = lastOnsetAt;
     if (onset == null) return false;
     return DateTime.now().difference(onset) <= window;
   }
@@ -87,10 +136,8 @@ class AudioAnalyzer {
   /// Nominal FFT frame duration — used by transitions timing compensation.
   double get fftBufferLatencyMs => (fftSize / sampleRate) * 1000.0;
 
-  /// True while blank/grace is discarding analysis (PCM may still accumulate).
-  bool get isBlanking =>
-      _ignoreDetectionsUntil != null &&
-      DateTime.now().isBefore(_ignoreDetectionsUntil!);
+  /// True while a grace / blank window suppresses analysis.
+  bool get isBlanking => _engine.isIgnoring;
 
   Future<bool> ensureMicrophonePermission() async {
     final recordGranted = await _recorder.hasPermission();
@@ -102,6 +149,9 @@ class AudioAnalyzer {
     return status.isGranted;
   }
 
+  /// Listens for [chord]. Only strums made after this call can produce a
+  /// [ChordHit] for it, so no extra grace period is needed between targets;
+  /// [gracePeriod] still suppresses analysis if a caller wants it.
   void setTargetChord(
     ChordDefinition chord, {
     double referenceA4Hz = 440,
@@ -109,13 +159,14 @@ class AudioAnalyzer {
     bool resetAnalysis = true,
   }) {
     _freePlayMode = false;
-    _freePlayChords = const [];
     _targetChord = chord;
-    _referenceA4Hz = referenceA4Hz;
-    _matcher ??= ChordMatcher(fftProcessor: _fftProcessor);
-
+    _currentA4 = referenceA4Hz;
+    _engine.setTarget(
+      chord,
+      referenceA4Hz: referenceA4Hz,
+      graceSamples: _samplesFor(gracePeriod),
+    );
     if (resetAnalysis) {
-      resetAnalysisState(gracePeriod: gracePeriod);
       _emitIdleFeedback(chord);
     }
   }
@@ -128,53 +179,29 @@ class AudioAnalyzer {
       throw ArgumentError('Free play requires at least one chord.');
     }
     _freePlayMode = true;
-    _freePlayChords = chords;
     _targetChord = chords.first;
-    _referenceA4Hz = referenceA4Hz;
-    _matcher ??= ChordMatcher(fftProcessor: _fftProcessor);
-    resetAnalysisState();
-
+    _currentA4 = referenceA4Hz;
+    _engine.setFreePlay(chords, referenceA4Hz: referenceA4Hz);
     if (!_isListening) {
       _emitFreePlayIdle();
     }
   }
 
   void resetAnalysisState({Duration? gracePeriod}) {
-    _ringBuffer.clear();
-    _fftProcessor.reset();
-    _lastAnalysisTime = null;
-    // A new target needs a *new* strum; keep the RMS history so an attack
-    // during the grace window is still recognised.
-    _lastOnsetAt = null;
-    _ignoreDetectionsUntil = gracePeriod == null
-        ? null
-        : DateTime.now().add(gracePeriod);
     if (gracePeriod != null) {
-      // ignore: avoid_print
-      print(
-        '[Acords Audio] grace START ${gracePeriod.inMilliseconds}ms '
-        '(clear buffer once; PCM fills during grace)',
-      );
+      _engine.ignoreFor(_samplesFor(gracePeriod));
     }
   }
 
-  /// Short mute so metronome click energy does not reach the FFT.
-  /// Clears the buffer once at the start; PCM still accumulates during blank
-  /// so the ring can be full when analysis resumes (avoids +FFT refill delay).
+  /// Short mute so metronome click energy does not reach the analysis.
   void blankInput({
     Duration duration = const Duration(milliseconds: 70),
   }) {
-    final until = DateTime.now().add(duration);
-    if (_ignoreDetectionsUntil == null ||
-        until.isAfter(_ignoreDetectionsUntil!)) {
-      _ignoreDetectionsUntil = until;
-    }
-    _ringBuffer.clear();
-    _fftProcessor.reset();
-    _lastAnalysisTime = null;
-    // ignore: avoid_print
-    print('[Acords Audio] blank ${duration.inMilliseconds}ms (buffer cleared once)');
+    _engine.ignoreFor(_samplesFor(duration));
   }
+
+  int _samplesFor(Duration? d) =>
+      d == null ? 0 : d.inMicroseconds * sampleRate ~/ 1000000;
 
   Future<void> start() {
     return _enqueue(() => _startImpl());
@@ -191,6 +218,15 @@ class AudioAnalyzer {
       await _stopImpl();
       if (!_feedbackController.isClosed) {
         await _feedbackController.close();
+      }
+      if (!_hitController.isClosed) {
+        await _hitController.close();
+      }
+      if (!_onsetController.isClosed) {
+        await _onsetController.close();
+      }
+      if (!_captureController.isClosed) {
+        await _captureController.close();
       }
       await _recorder.dispose();
     });
@@ -254,8 +290,13 @@ class AudioAnalyzer {
         return;
       }
 
-      resetAnalysisState();
-      _resetOnsetTracker();
+      _engine.reset();
+      _clock.reset();
+      // Re-arm the current target on the fresh clock.
+      final target = _targetChord;
+      if (!_freePlayMode && target != null) {
+        _engine.setTarget(target, referenceA4Hz: _currentA4);
+      }
       _isListening = true;
 
       _pcmSubscription = stream.listen(
@@ -299,8 +340,6 @@ class AudioAnalyzer {
       }
     } catch (_) {}
 
-    resetAnalysisState();
-
     if (_disposed || _feedbackController.isClosed) return;
 
     if (_freePlayMode) {
@@ -314,160 +353,50 @@ class AudioAnalyzer {
   }
 
   void _emitIdleFeedback(ChordDefinition chord) {
-    final matcher = _matcher;
-    if (matcher == null || _feedbackController.isClosed) {
-      return;
-    }
-    _feedbackController.add(matcher.idleFeedback(chord));
+    if (_feedbackController.isClosed) return;
+    _feedbackController.add(_matcher.idleFeedback(chord));
   }
 
   void _emitFreePlayIdle() {
-    final matcher = _matcher;
-    if (matcher == null || _feedbackController.isClosed) {
-      return;
-    }
-    _feedbackController.add(matcher.freePlayWaiting(0));
+    if (_feedbackController.isClosed) return;
+    _feedbackController.add(_matcher.freePlayWaiting(0));
   }
+
+  /// Sample clock → [MonotonicClock] time.
+  late final AudioClockMapper _clock = AudioClockMapper(sampleRate: sampleRate);
 
   void _onPcmChunk(List<int> pcmBytes) {
-    final matcher = _matcher;
-    if (matcher == null || !_isListening) {
-      return;
-    }
-    if (!_freePlayMode && _targetChord == null) {
-      return;
-    }
-
-    _ringBuffer.writePcm16LeBytes(pcmBytes);
-    _trackOnset(pcmBytes);
-
-    final ignoreUntil = _ignoreDetectionsUntil;
-    if (ignoreUntil != null) {
-      if (DateTime.now().isBefore(ignoreUntil)) {
-        // Skip FFT during blank/grace, but keep filling the ring buffer so a
-        // strum on the tick is ready to analyze as soon as the window ends.
-        return;
+    if (!_isListening) return;
+    final arrivalUs = MonotonicClock.nowUs;
+    _recording?.add(pcmBytes);
+    final frames = _engine.addPcm16(pcmBytes);
+    _clock.onChunk(arrivalUs, _engine.sampleClock);
+    final onsets = _engine.takeOnsets();
+    if (onsets.isNotEmpty && !_onsetController.isClosed) {
+      for (final sample in onsets) {
+        _onsetController.add(_clock.usOfSample(sample));
       }
-      _ignoreDetectionsUntil = null;
-      // Keep PCM already accumulated; only reset spectral state.
-      _fftProcessor.reset();
-      _lastAnalysisTime = null;
-      // ignore: avoid_print
-      print(
-        '[Acords Audio] grace/blank END — resume FFT '
-        '(bufferFull=${_ringBuffer.isFull})',
-      );
-      // Fall through and analyze this chunk if the ring is already full.
     }
-
-    if (!_ringBuffer.isFull) {
-      return;
-    }
-
-    final now = DateTime.now();
-    if (_lastAnalysisTime != null &&
-        now.difference(_lastAnalysisTime!).inMilliseconds <
-            analysisIntervalMs) {
-      return;
-    }
-    _lastAnalysisTime = now;
-
-    final frame = _ringBuffer.toOrderedFrame();
-    // Hann-windowed FFT → magnitude bins (~5.4 Hz resolution at 44.1 kHz / 8192).
-    final magnitudes = _fftProcessor.computeMagnitudes(frame);
-    final level = frameRms(frame);
-
-    final feedback = _freePlayMode
-        ? matcher.identifyBestChord(
-            chords: _freePlayChords,
-            magnitudes: magnitudes,
-            referenceA4Hz: _referenceA4Hz,
-            inputLevel: level,
-          )
-        : matcher.evaluate(
-            chord: _targetChord!,
-            magnitudes: magnitudes,
-            referenceA4Hz: _referenceA4Hz,
-            inputLevel: level,
-          );
-
-    if (feedback.matchStatus == ChordMatchStatus.waiting) {
-      final last = _lastWaitingLogAt;
-      if (last == null || now.difference(last).inMilliseconds >= 500) {
-        _lastWaitingLogAt = now;
-        // ignore: avoid_print
-        print(
-          '[Acords Audio] blocked RMS/waiting level=${level.toStringAsFixed(4)} '
-          't_detect=${now.millisecondsSinceEpoch}',
+    final captures = _engine.takeCaptures();
+    if (captures.isNotEmpty && !_captureController.isClosed) {
+      for (final c in captures) {
+        _captureController.add(
+          TimedStrumCapture(atUs: _clock.usOfSample(c.onsetSample), capture: c),
         );
       }
-    } else if (feedback.matchStatus == ChordMatchStatus.perfect ||
-        feedback.matchStatus == ChordMatchStatus.close) {
-      // ignore: avoid_print
-      print(
-        '[Acords Audio] detect ${feedback.matchStatus.name} '
-        'chord=${feedback.chordName} level=${level.toStringAsFixed(4)} '
-        't_detect=${now.millisecondsSinceEpoch}',
-      );
     }
-
-    if (!_feedbackController.isClosed) {
-      _feedbackController.add(feedback);
-    }
-  }
-
-  void _resetOnsetTracker() {
-    _onsetRmsHistory.clear();
-    _onsetSumSquares = 0;
-    _onsetSampleCount = 0;
-    _lastOnsetAt = null;
-  }
-
-  /// Accumulates PCM into fixed 40 ms blocks and flags an onset when a block's
-  /// RMS jumps ≥ [_onsetRatio]× above the quietest block 80–400 ms earlier.
-  void _trackOnset(List<int> pcmBytes) {
-    for (var i = 0; i + 1 < pcmBytes.length; i += 2) {
-      final unsigned = pcmBytes[i] | (pcmBytes[i + 1] << 8);
-      final signed = unsigned >= 0x8000 ? unsigned - 0x10000 : unsigned;
-      final sample = signed / 32768.0;
-      _onsetSumSquares += sample * sample;
-      _onsetSampleCount++;
-
-      if (_onsetSampleCount >= _onsetBlockSamples) {
-        final rms = sqrt(_onsetSumSquares / _onsetSampleCount);
-        _onsetSumSquares = 0;
-        _onsetSampleCount = 0;
-        _onOnsetBlock(rms);
+    for (final frame in frames) {
+      if (_feedbackController.isClosed) return;
+      _feedbackController.add(frame.feedback);
+      final hit = frame.hit;
+      if (hit != null && !_hitController.isClosed) {
+        // ignore: avoid_print
+        print(
+          '[Acords Audio] hit ${hit.chordId} '
+          'latency=${hit.latencyMs.toStringAsFixed(0)}ms',
+        );
+        _hitController.add(hit);
       }
-    }
-  }
-
-  void _onOnsetBlock(double rms) {
-    final history = _onsetRmsHistory;
-    final referenceEnd = history.length - _onsetReferenceSkipBlocks;
-    if (referenceEnd >= 1) {
-      var reference = double.infinity;
-      for (var i = 0; i < referenceEnd; i++) {
-        reference = min(reference, history[i]);
-      }
-      if (rms >= _onsetMinLevel && rms >= reference * _onsetRatio) {
-        final now = DateTime.now();
-        final previous = _lastOnsetAt;
-        if (previous == null ||
-            now.difference(previous).inMilliseconds > 200) {
-          // ignore: avoid_print
-          print(
-            '[Acords Audio] onset rms=${rms.toStringAsFixed(4)} '
-            'ref=${reference.toStringAsFixed(4)}',
-          );
-        }
-        _lastOnsetAt = now;
-      }
-    }
-
-    history.add(rms);
-    if (history.length > _onsetHistoryBlocks) {
-      history.removeAt(0);
     }
   }
 }
