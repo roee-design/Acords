@@ -93,12 +93,12 @@
     {
       "id": "yonatan_katan",
       "title": "יונתן הקטן",
-      "artist": "שיר ילדים מסורתי",
+      "artist": "לוין קיפניס · אימון מנגינה",
       "difficulty": 1,
       "bpm": 100,
-      "instrumental": false,
+      "instrumental": true,
       "rtl": true,
-      "publicDomain": true,
+      "publicDomain": false,
       "pattern": {
         "id": "kids_down4",
         "name": "ארבע מכות למטה",
@@ -109,26 +109,26 @@
       "lines": [
         {
           "segments": [
-            { "chordId": "c_major", "lyrics": "יונתן הקטן " },
-            { "chordId": "g_major", "lyrics": "רץ בבוקר אל הגן" }
+            { "chordId": "c_major", "lyrics": "" },
+            { "chordId": "g_major", "lyrics": "" }
           ]
         },
         {
           "segments": [
-            { "chordId": "a_minor", "lyrics": "הוא טיפס על העץ " },
-            { "chordId": "f_major", "lyrics": "אפרוחים חיפש" }
+            { "chordId": "a_minor", "lyrics": "" },
+            { "chordId": "f_major", "lyrics": "" }
           ]
         },
         {
           "segments": [
-            { "chordId": "c_major", "lyrics": "אוי מה קרה " },
-            { "chordId": "g_major", "lyrics": "יונתן נפל" }
+            { "chordId": "c_major", "lyrics": "" },
+            { "chordId": "g_major", "lyrics": "" }
           ]
         },
         {
           "segments": [
-            { "chordId": "f_major", "lyrics": "ושבר " },
-            { "chordId": "c_major", "lyrics": "את רגלו" }
+            { "chordId": "f_major", "lyrics": "" },
+            { "chordId": "c_major", "lyrics": "" }
           ]
         }
       ]

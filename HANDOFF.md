@@ -25,7 +25,7 @@
 
 ### כיוון ארכיטקטורה נוכחי (`1.0.2+1`)
 
-1. **מעברי אקורדים מוקפאים** — הוסרו ממסך הבית ומהניווט; `lib/ui/chord_transitions_screen.dart` נשאר בקוד אך לא נטען (אין טיימרים ברקע).
+1. **מעברי אקורדים מוקפאים** — הוסרו ממסך הבית ומהניווט; `lib/ui/chord_transitions_screen.dart` נשאר בקוד אך לא נטען (אין טיימרים ברקע). `song_guided_path_screen.dart` שלא היה בשימוש נמחק (2026-12-09).
 2. **קטלוג לפי רמת קושי** — `difficulty` (1–5) + `category` לכל אקורד; **30 אקורדים** ב־`assets/chords.json`.
 3. **ספרייה + אימון** — סינון/טאבים לפי 5 רמות; באימון FilterChips לרמה + דרופדאון מסונן.
 4. **דיאגרמת אקורדים** — מספר אצבע על הסריג (1–4), מספרי סריג בצד, חלון מתחיל מסריג 2/3 כשצריך, תוויות מיתר `6·E`…`1·e` מתחת.
@@ -40,6 +40,7 @@
 
 | תאריך | סוג | נתיב APK | מה נכנס לבנייה |
 |--------|-----|----------|----------------|
+| 2026-12-09 | ניקוי (ללא בנייה) | — | README נכתב מחדש; «יונתן הקטן» הפך ל־instrumental (המילים של לוין קיפניס מוגנות ב־©); תיקון `test/widget_test.dart` לטקסט העברי; נמחקו `testssl.java` ו־`song_guided_path_screen.dart` (מסך המעברים נשאר מוקפא) |
 | 2026-09-25 | debug | `build/app/outputs/flutter-apk/app-debug.apk` | `1.0.2+1`: ארכיטקטורה — טאב «שירים»; לימוד פריטות (6 דפוסים + 3 שלבים); `StrumPreviewService` mediaPlayer+WAV+ארפג׳ו; תיבות ריקות ל־instrumental |
 | 2026-09-25 | debug | `build/app/outputs/flutter-apk/app-debug.apk` | `1.0.2+1`: שירים — מסלול מודרך 3 שלבים + נגן חופשי; תיקון `StrumPreviewService` (טיקים ↓/↑/✕); `songs.json` PD + instrumental; RTL+LTR; תיקון פרמטר `activeSegment` ב־`SongLyricLineView` |
 | 2026-09-24 | debug | `build/app/outputs/flutter-apk/app-debug.apk` | `1.0.2+1`: שירים/פריטות — עזרה (↓↑✕− + רשת 1־ו־2־ו); השמעת דפוס בלולאה (`StrumPreviewService`); 4 שירים מוכרים עם אקורדים/BPM/דפוס (בלי מילים מקוריות מטעמי ©) |
@@ -106,7 +107,7 @@
 - `record` — PCM16 מהמיקרופון
 - `fftea` — FFT
 - `permission_handler` — הרשאת מיקרופון
-- `audioplayers` — נשאר בפרויקט (מטרונום למסך מעברים המוקפא); לא בשימוש בניווט הנוכחי
+- `audioplayers` — השמעת אקורדים, `StrumPreviewService` (מטרונום/פריטות), ומטרונום במסך המעברים המוקפא
 
 ---
 
